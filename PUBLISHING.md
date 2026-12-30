@@ -11,7 +11,7 @@
 
 首次使用该 scope 时，可检查权限：
 
-```powershell
+```sh
 npm access ls-packages @wagzhi
 ```
 
@@ -22,7 +22,7 @@ npm access ls-packages @wagzhi
 1. 更新根目录 `package.json`、`package-lock.json` 与三个受管资源模板中的版本号，遵循语义化版本；运行测试核对版本一致性。
 2. 安装锁定依赖并运行完整检查：
 
-```powershell
+```sh
 npm ci
 npm test
 npm audit --omit=dev
@@ -31,11 +31,13 @@ npm run pack:check
 
 3. 创建本地 tarball：
 
-```powershell
+```sh
 npm pack
 ```
 
 4. 在隔离目录中验证 tarball。以下示例不会修改真实 OpenCode 配置：
+
+**PowerShell：**
 
 ```powershell
 $testRoot = Join-Path $env:TEMP ("plan-spec-publish-test-" + [guid]::NewGuid().ToString("N"))
@@ -60,14 +62,39 @@ try {
 Remove-Item Env:PLAN_SPEC_HOME
 ```
 
-确认 tarball 只包含 `dist/`、共享技能及其 Codex 元数据、可选命令/路由模板、许可证、README 和 `package.json`；不应包含插件、受管子 agent、MCP 配置、测试产物、`node_modules`、本地密钥或真实配置。
+**macOS / zsh：**
+
+```zsh
+testRoot="$(mktemp -d "${TMPDIR:-/tmp}/plan-spec-publish-test-XXXXXX")"
+project="$testRoot/project"
+mkdir -p "$project"
+printf '{}\n' > "$project/opencode.jsonc"
+export PLAN_SPEC_HOME="$testRoot/home"
+tgz="$(npm pack --pack-destination "$testRoot" --silent)"
+npm install --prefix "$testRoot" --no-save --package-lock=false "$testRoot/$tgz"
+cli="$testRoot/node_modules/@wagzhi/plan-spec/dist/cli.js"
+
+(
+  cd "$project"
+  node "$cli" install
+  node "$cli" doctor --json
+  node "$cli" upgrade
+  node "$cli" uninstall
+)
+
+unset PLAN_SPEC_HOME
+```
+
+确认 tarball 只包含 `dist/`、共享技能及其参考文档和 Codex 元数据、可选命令/路由模板、许可证、README 和 `package.json`；不应包含插件、受管子 agent、MCP 配置、测试产物、`node_modules`、本地密钥或真实配置。
 
 ## 用 npm exec 调试本地 tarball
 
-已在项目目录执行 `npm pack`，生成 `wagzhi-plan-spec-0.5.0.tgz` 后，可直接用 tarball 的绝对路径测试 CLI，无须先发布到 npm，也无须在目标项目安装 npm 依赖。以下示例在隔离项目中运行，避免修改真实项目；更换版本时同步修改文件名。
+已在项目目录执行 `npm pack`，生成 `wagzhi-plan-spec-0.6.0.tgz` 后，可直接用 tarball 的绝对路径测试 CLI，无须先发布到 npm，也无须在目标项目安装 npm 依赖。以下示例在隔离项目中运行，避免修改真实项目；更换版本时同步修改文件名。
+
+**PowerShell：**
 
 ```powershell
-$tgz = (Resolve-Path .\wagzhi-plan-spec-0.5.0.tgz).Path
+$tgz = (Resolve-Path .\wagzhi-plan-spec-0.6.0.tgz).Path
 $testRoot = Join-Path $env:TEMP ("plan-spec-exec-test-" + [guid]::NewGuid().ToString("N"))
 $project = Join-Path $testRoot "project"
 New-Item -ItemType Directory -Force $project | Out-Null
@@ -86,19 +113,40 @@ try {
 }
 ```
 
-`$tgz` 是打包文件的绝对路径，`npm exec --package` 会将它作为 npm 包执行，不会调用系统关联的压缩软件（不要写成 `npx exec`）。`install`、`doctor`、`upgrade` 和 `uninstall` 均作用于命令执行时的当前目录。确认 `doctor --json` 所有检查项的 `ok` 为 `true`；卸载后仅清理共享技能的 `plan-spec` 目录，不删除 `.agents/skills`、`.opencode/commands` 等父目录。测试产生的临时目录可在确认后自行清理。
+**macOS / zsh：**
+
+```zsh
+tgz="$PWD/wagzhi-plan-spec-0.6.0.tgz"
+testRoot="$(mktemp -d "${TMPDIR:-/tmp}/plan-spec-exec-test-XXXXXX")"
+project="$testRoot/project"
+mkdir -p "$project"
+printf '{}\n' > "$project/opencode.jsonc"
+export PLAN_SPEC_HOME="$testRoot/state"
+
+(
+  cd "$project"
+  npm exec --yes --package="$tgz" -- plan-spec install
+  npm exec --yes --package="$tgz" -- plan-spec doctor --json
+  npm exec --yes --package="$tgz" -- plan-spec upgrade
+  npm exec --yes --package="$tgz" -- plan-spec uninstall
+)
+
+unset PLAN_SPEC_HOME
+```
+
+PowerShell 中的 `$tgz`、zsh 中的 `tgz` 是打包文件的绝对路径，`npm exec --package` 会将它作为 npm 包执行，不会调用系统关联的压缩软件（不要写成 `npx exec`）。`install`、`doctor`、`upgrade` 和 `uninstall` 均作用于命令执行时的当前目录。确认 `doctor --json` 所有检查项的 `ok` 为 `true`；卸载后仅清理共享技能的 `plan-spec` 目录，不删除 `.agents/skills`、`.opencode/commands` 等父目录。测试产生的临时目录可在确认后自行清理。
 
 ## 发布
 
 包的 `package.json` 已设置 `publishConfig.access` 为 `public`。先执行 dry-run：
 
-```powershell
+```sh
 npm publish --dry-run
 ```
 
 确认输出的包名、版本和文件清单正确后，发布安装器：
 
-```powershell
+```sh
 npm publish
 ```
 
@@ -115,13 +163,13 @@ npm error network request to <url> failed, reason: Client network socket disconn
 
 这是瞬时连接重置，不是持续被封，通常重试即可恢复。可开启自动重试并放宽超时：
 
-```powershell
+```sh
 npm publish --fetch-retries 6 --fetch-retry-mintimeout 2000 --fetch-retry-maxtimeout 10000 --fetch-timeout 180000
 ```
 
 若本地跑着 Clash 等代理（如 `127.0.0.1:7897`），可临时走代理发布：
 
-```powershell
+```sh
 npm publish --proxy http://127.0.0.1:7897 --https-proxy http://127.0.0.1:7897
 ```
 
@@ -142,7 +190,7 @@ npm error 403 Forbidden - PUT <url> - Two-factor authentication or granular acce
 
 等待 registry 可见后，在新目录运行：
 
-```powershell
+```sh
 npx @wagzhi/plan-spec --help
 npx @wagzhi/plan-spec install --help
 npx @wagzhi/plan-spec upgrade --help

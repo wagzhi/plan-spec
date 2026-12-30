@@ -1,10 +1,16 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { access, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { access, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { platform, tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+
+const projectSkillDir = join(".agents", "skills", "plan-spec")
+const referenceNames = [
+  "project-configuration.md", "current-workspace.md", "worktree-workflow.md",
+  "plan-template.md", "tooling-and-isolation.md", "completion-and-recovery.md",
+]
 
 function run(args, env, cwd) {
   return execFileSync(process.execPath, [join(process.cwd(), "dist", "cli.js"), ...args], {
@@ -13,15 +19,16 @@ function run(args, env, cwd) {
 }
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "plan-spec-test-"))
+  // A subprocess cwd is canonicalized on macOS (e.g. /var -> /private/var).
+  const root = await realpath(await mkdtemp(join(tmpdir(), "plan-spec-test-")))
   const project = join(root, "project")
   await mkdir(project)
   return { root, project, home: join(root, "state"), global: join(root, "config") }
 }
 
-function managedStatePath(home, project) {
-  const key = platform() === "win32" ? project.toLowerCase() : project
-  return join(home, "installations", `${createHash("sha256").update(`project:${key}`).digest("hex")}.json`)
+function managedStatePath(home, target, scope = "project") {
+  const key = platform() === "win32" ? target.toLowerCase() : target
+  return join(home, "installations", `${createHash("sha256").update(`${scope}:${key}`).digest("hex")}.json`)
 }
 
 async function packageFixture(root, version) {
@@ -31,9 +38,26 @@ async function packageFixture(root, version) {
   await cp(join(process.cwd(), "assets"), join(directory, "assets"), { recursive: true })
   await symlink(join(process.cwd(), "node_modules"), join(directory, "node_modules"), platform() === "win32" ? "junction" : "dir")
   await writeFile(join(directory, "package.json"), JSON.stringify({ version, type: "module" }))
-  return (args, env, cwd) => execFileSync(process.execPath, [join(directory, "dist", "cli.js"), ...args], {
+  return (args, env, cwd, nodeOptions = []) => execFileSync(process.execPath, [...nodeOptions, join(directory, "dist", "cli.js"), ...args], {
     cwd, env: { ...process.env, ...env }, encoding: "utf8",
   })
+}
+
+async function simulateSkillBeforeReferences(home, target, scope) {
+  const stateFile = managedStatePath(home, target, scope)
+  const state = JSON.parse(await readFile(stateFile, "utf8"))
+  const skillDir = join(target, scope === "project" ? projectSkillDir : join("skills", "plan-spec"))
+  for (const name of referenceNames) {
+    const file = join(skillDir, "references", name)
+    delete state.files[file]
+    delete state.resourceVersions[file]
+    await rm(file)
+  }
+  const skill = join(skillDir, "SKILL.md")
+  const text = "# Plan-Spec v0.5.0\n\n<!-- plan-spec-version: 0.5.0 -->\n"
+  await writeFile(skill, text)
+  state.files[skill] = createHash("sha256").update(text).digest("hex")
+  await writeFile(stateFile, JSON.stringify(state))
 }
 
 test("installed resources share the package version and an equal-version upgrade does not rewrite them", async () => {
@@ -49,6 +73,7 @@ test("installed resources share the package version and an equal-version upgrade
     const files = [skill, command, routing]
     for (const file of files) assert.match(await readFile(file, "utf8"), new RegExp(`<!-- plan-spec-version: ${version.replaceAll(".", "\\.")} -->`))
     const state = JSON.parse(await readFile(managedStatePath(home, project), "utf8"))
+    files.push(...referenceNames.map((name) => join(project, projectSkillDir, "references", name)))
     for (const file of files) assert.equal(state.resourceVersions[file], version)
     const dates = await Promise.all(files.map(async (file) => (await stat(file)).mtimeMs))
     assert.match(run(["upgrade"], env, project), /no files changed/)
@@ -171,22 +196,90 @@ test("a full upgrade preserves the existing command choice and user AGENTS.md co
   const env = { PLAN_SPEC_HOME: home }
   try {
     const older = await packageFixture(root, "0.5.0")
-    const newer = await packageFixture(root, "0.5.1")
-    await writeFile(join(project, "AGENTS.md"), "# Keep this\n")
+    const newer = await packageFixture(root, "0.6.0")
+    const projectRules = "\n# Keep this\n\n- 工作区模式：worktree\n \n"
+    await writeFile(join(project, "AGENTS.md"), projectRules)
     older(["install", "--with-opencode-command"], env, project)
-    await writeFile(join(project, "AGENTS.md"), `${await readFile(join(project, "AGENTS.md"), "utf8")}\n# Extra instructions\n`)
+    await simulateSkillBeforeReferences(home, project, "project")
+    const extraRules = "\n# Extra instructions\n- 合并由开发者执行\n \n"
+    await writeFile(join(project, "AGENTS.md"), `${await readFile(join(project, "AGENTS.md"), "utf8")}${extraRules}`)
     newer(["upgrade"], env, project)
-    assert.match(await readFile(join(project, ".opencode", "commands", "plan-spec.md"), "utf8"), /plan-spec-version: 0\.5\.1/)
+    assert.match(await readFile(join(project, ".opencode", "commands", "plan-spec.md"), "utf8"), /plan-spec-version: 0\.6\.0/)
     const routing = await readFile(join(project, "AGENTS.md"), "utf8")
-    assert.match(routing, /# Keep this/)
-    assert.match(routing, /# Extra instructions/)
-    assert.match(routing, /plan-spec-version: 0\.5\.1/)
+    assert.ok(routing.startsWith(projectRules))
+    assert.ok(routing.endsWith(extraRules))
+    assert.match(routing, /plan-spec-version: 0\.6\.0/)
     assert.equal((routing.match(/plan-spec-package:begin/g) ?? []).length, 1)
+    const projectChecks = JSON.parse(newer(["doctor", "--json"], env, project))
+    for (const name of referenceNames) assert.equal(projectChecks.find((check) => check.name === name)?.ok, true)
     older(["install", "--scope", "global", "--config-dir", global], env, project)
+    await simulateSkillBeforeReferences(home, global, "global")
     newer(["upgrade", "--scope", "global", "--config-dir", global], env, project)
-    assert.match(await readFile(join(global, "skills", "plan-spec", "SKILL.md"), "utf8"), /plan-spec-version: 0\.5\.1/)
+    assert.match(await readFile(join(global, "skills", "plan-spec", "SKILL.md"), "utf8"), /plan-spec-version: 0\.6\.0/)
+    const globalChecks = JSON.parse(newer(["doctor", "--scope", "global", "--config-dir", global, "--json"], env, project))
+    for (const name of referenceNames) assert.equal(globalChecks.find((check) => check.name === name)?.ok, true)
     newer(["uninstall", "--scope", "global", "--config-dir", global], env, project)
+    await assert.rejects(access(join(global, "skills", "plan-spec")))
     newer(["uninstall"], env, project)
+    const remaining = await readFile(join(project, "AGENTS.md"), "utf8")
+    assert.ok(remaining.startsWith(projectRules))
+    assert.ok(remaining.endsWith(extraRules))
+    assert.doesNotMatch(remaining, /plan-spec-package:begin/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("new references do not take ownership of project files during upgrade", async () => {
+  const { root, project, home } = await fixture()
+  const env = { PLAN_SPEC_HOME: home }
+  try {
+    const older = await packageFixture(root, "0.5.0")
+    older(["install"], env, project)
+    await simulateSkillBeforeReferences(home, project, "project")
+    const skillDir = join(project, projectSkillDir)
+    const reference = join(skillDir, "references", "plan-template.md")
+    await writeFile(reference, "# Local plan template\n")
+    const stateFile = managedStatePath(home, project)
+    const before = await readFile(stateFile, "utf8")
+
+    assert.throws(() => run(["upgrade"], env, project), /refusing to overwrite: .*plan-template\.md/)
+    assert.equal(await readFile(reference, "utf8"), "# Local plan template\n")
+    assert.equal(await readFile(stateFile, "utf8"), before)
+    assert.match(await readFile(join(skillDir, "SKILL.md"), "utf8"), /plan-spec-version: 0\.5\.0/)
+    await assert.rejects(access(join(skillDir, "references", "worktree-workflow.md")))
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("upgrade rolls back new references when recording the installation fails", async () => {
+  const { root, project, home } = await fixture()
+  const env = { PLAN_SPEC_HOME: home }
+  try {
+    const older = await packageFixture(root, "0.5.0")
+    const newer = await packageFixture(root, "0.6.0")
+    older(["install", "--with-opencode-command"], env, project)
+    await simulateSkillBeforeReferences(home, project, "project")
+    const stateFile = managedStatePath(home, project)
+    const before = await readFile(stateFile, "utf8")
+    const writeFailure = join(root, "fail-manifest-write.mjs")
+    await writeFile(writeFailure, `
+      import fs from "node:fs/promises"
+      import { syncBuiltinESMExports } from "node:module"
+      const writeFile = fs.writeFile
+      fs.writeFile = async (file, ...args) => {
+        if (file === process.env.BLOCKED_MANIFEST) throw new Error("simulated manifest write failure")
+        return writeFile(file, ...args)
+      }
+      syncBuiltinESMExports()
+    `)
+    assert.throws(
+      () => newer(["upgrade"], { ...env, BLOCKED_MANIFEST: stateFile }, project, ["--import", writeFailure]),
+      /simulated manifest write failure/,
+    )
+    const refs = join(project, projectSkillDir, "references")
+    for (const name of referenceNames) await assert.rejects(access(join(refs, name)))
+    assert.equal(await readFile(stateFile, "utf8"), before)
+    assert.ok(JSON.parse(older(["doctor", "--json"], env, project)).every((check) => check.ok))
+    newer(["upgrade"], env, project)
+    assert.ok(JSON.parse(newer(["doctor", "--json"], env, project)).every((check) => check.ok))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -198,11 +291,14 @@ test("default install puts only skill, command and routing in the current projec
     await writeFile(join(project, "opencode.jsonc"), "{}\n")
     run(["install"], env, project)
     const skill = await readFile(join(project, ".agents", "skills", "plan-spec", "SKILL.md"), "utf8")
-    assert.match(skill, /计划规范/)
+    assert.match(skill, /项目任务规划与执行规范/)
     assert.doesNotMatch(skill, /@git-agent|@gitee-agent|spec\/plan-spec\.json|Gitee/)
-    assert.match(skill, /当前会话上下文规划、完善或执行/)
-    assert.match(skill, /同一会话从只读规划模式切至允许写入的模式/)
+    assert.match(skill, /同一会话中存在完整且唯一关联的未完成计划/)
     assert.match(skill, /不得按文件时间/)
+    for (const name of referenceNames) {
+      assert.ok(skill.includes(`references/${name}`))
+      await access(join(project, projectSkillDir, "references", name))
+    }
     assert.match(await readFile(join(project, ".agents", "skills", "plan-spec", "agents", "openai.yaml"), "utf8"), /allow_implicit_invocation: false/)
     const command = await readFile(join(project, ".opencode", "commands", "plan-spec.md"), "utf8")
     assert.match(command, /\$ARGUMENTS/)
@@ -233,7 +329,7 @@ test("default install from a Git subdirectory stays in that directory", async ()
     await mkdir(nested, { recursive: true })
     run(["install"], env, nested)
     const skill = await readFile(join(nested, ".agents", "skills", "plan-spec", "SKILL.md"), "utf8")
-    assert.match(skill, /计划规范/)
+    assert.match(skill, /项目任务规划与执行规范/)
     assert.match(skill, /不因外层 Git 仓库而上溯/)
     assert.match(await readFile(join(nested, "AGENTS.md"), "utf8"), /plan-spec-package:begin/)
     await assert.rejects(access(join(nested, ".opencode")))
@@ -253,7 +349,7 @@ test("explicit project directory works outside Git and preserves existing AGENTS
     await writeFile(instructions, "# Keep me\n")
     run(["install", "--project-dir", project], env)
     run(["install", "--project-dir", project], env)
-    assert.match(await readFile(join(project, ".agents", "skills", "plan-spec", "SKILL.md"), "utf8"), /计划规范/)
+    assert.match(await readFile(join(project, ".agents", "skills", "plan-spec", "SKILL.md"), "utf8"), /项目任务规划与执行规范/)
     await assert.rejects(access(join(project, ".opencode", "commands")))
     assert.equal((await readFile(instructions, "utf8")).match(/plan-spec-package:begin/g)?.length, 1)
     await writeFile(instructions, `${await readFile(instructions, "utf8")}\n# User addition\n`)
@@ -437,7 +533,8 @@ test("global scope installs skill only", async () => {
   const env = { PLAN_SPEC_HOME: home }
   try {
     run(["install", "--scope", "global", "--config-dir", global], env, project)
-    assert.match(await readFile(join(global, "skills", "plan-spec", "SKILL.md"), "utf8"), /计划规范/)
+    assert.match(await readFile(join(global, "skills", "plan-spec", "SKILL.md"), "utf8"), /项目任务规划与执行规范/)
+    await assert.rejects(access(join(global, "skills", "plan-spec", "agents")))
     await assert.rejects(access(join(global, "commands")))
     await assert.rejects(access(join(global, "AGENTS.md")))
     await assert.rejects(access(join(project, ".opencode")))
@@ -446,6 +543,36 @@ test("global scope installs skill only", async () => {
     run(["uninstall", "--scope", "global", "--config-dir", global], env, project)
     await assert.rejects(access(join(global, "skills", "plan-spec")))
     await access(join(global, "skills"))
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("modified reference files are reported and preserved, along with user-added references", async () => {
+  const { root, project, home } = await fixture()
+  const env = { PLAN_SPEC_HOME: home }
+  try {
+    run(["install"], env, project)
+    const skillDir = join(project, projectSkillDir)
+    const reference = join(skillDir, "references", "plan-template.md")
+    const original = await readFile(reference, "utf8")
+    const customReference = join(skillDir, "references", "custom.md")
+    await writeFile(reference, "# User edits\n")
+    await writeFile(customReference, "# User reference\n")
+
+    let report
+    try { run(["doctor", "--json"], env, project) }
+    catch (error) { report = error.stdout }
+    assert.equal(JSON.parse(report).find((check) => check.name === "plan-template.md")?.ok, false)
+    assert.throws(() => run(["upgrade"], env, project), /modified; refusing to upgrade: .*plan-template\.md/)
+    assert.throws(() => run(["install"], env, project), /modified; refusing to overwrite: .*plan-template\.md/)
+    assert.match(run(["uninstall"], env, project), /Preserved modified files/)
+    assert.equal(await readFile(reference, "utf8"), "# User edits\n")
+    assert.equal(await readFile(customReference, "utf8"), "# User reference\n")
+    await assert.rejects(access(join(skillDir, "references", "worktree-workflow.md")))
+
+    await writeFile(reference, original)
+    await rm(customReference)
+    run(["uninstall"], env, project)
+    await assert.rejects(access(skillDir))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

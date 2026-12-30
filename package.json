@@ -1,6 +1,6 @@
 {
   "name": "@wagzhi/plan-spec",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Install the plan-spec skill for OpenCode and Codex.",
   "license": "MIT",
   "type": "module",
@@ -11,6 +11,7 @@
     "dist",
     "assets/skills/plan-spec/SKILL.md",
     "assets/skills/plan-spec/agents/openai.yaml",
+    "assets/skills/plan-spec/references",
     "assets/commands/plan-spec.md",
     "assets/templates/plan-spec-project-routing.md",
     "assets/templates/plan-spec-routing.md",

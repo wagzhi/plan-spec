@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { mkdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises"
 import { homedir, platform } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { applyEdits, modify, parse, ParseError } from "jsonc-parser"
 
@@ -32,6 +32,7 @@ type LegacyManifest = {
 }
 
 const assets = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "assets")
+const skillAssets = join(assets, "skills", "plan-spec")
 const marker = /<!-- plan-spec-package:begin -->[\s\S]*?<!-- plan-spec-package:end -->/
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 let packageVersionPromise: Promise<string> | undefined
@@ -44,6 +45,12 @@ export function packageVersion() {
 function renderVersion(content: string, version: string) {
   if (!/<!-- plan-spec-version: [^>]+ -->/.test(content)) throw new Error("Missing plan-spec version marker in packaged asset.")
   return content.replace(/<!-- plan-spec-version: [^>]+ -->/g, `<!-- plan-spec-version: ${version} -->`)
+}
+
+function withRoutingBlock(text: string, block: string) {
+  if (marker.test(text)) return text.replace(marker, () => block)
+  const separator = !text || /\r?\n\r?\n$/.test(text) ? "" : text.endsWith("\n") ? "\n" : "\n\n"
+  return `${text}${separator}${block}\n`
 }
 
 // Compare npm-style semver, including prereleases; build metadata does not affect precedence.
@@ -114,6 +121,7 @@ async function loadInstallation(path: string): Promise<Installation | undefined>
 }
 
 function projectSkillPath(target: string) { return join(target, ".agents", "skills", "plan-spec", "SKILL.md") }
+function skillPath(scope: Scope, target: string) { return scope === "project" ? projectSkillPath(target) : join(target, "skills", "plan-spec", "SKILL.md") }
 function oldProjectSkillPath(target: string) { return join(target, ".opencode", "skills", "plan-spec", "SKILL.md") }
 function commandPath(target: string) { return join(target, ".opencode", "commands", "plan-spec.md") }
 
@@ -170,12 +178,42 @@ async function hasOpencodeMarker(target: string) {
   return false
 }
 
-async function installationFiles(scope: Scope, target: string, withCommand: boolean) {
-  const skill = scope === "project" ? projectSkillPath(target) : join(target, "skills", "plan-spec", "SKILL.md")
-  const files = [{ source: join(assets, "skills", "plan-spec", "SKILL.md"), dest: skill }]
-  if (scope === "project") files.push({ source: join(assets, "skills", "plan-spec", "agents", "openai.yaml"), dest: join(dirname(skill), "agents", "openai.yaml") })
-  if (withCommand) files.push({ source: join(assets, "commands", "plan-spec.md"), dest: commandPath(target) })
+type InstallFile = { dest: string; content: string }
+
+async function referenceFiles(sourceDir: string, destDir: string): Promise<InstallFile[]> {
+  const files: InstallFile[] = []
+  for (const entry of await readdir(sourceDir, { withFileTypes: true })) {
+    const source = join(sourceDir, entry.name)
+    const dest = join(destDir, entry.name)
+    if (entry.isDirectory()) files.push(...await referenceFiles(source, dest))
+    else if (entry.isFile()) files.push({ dest, content: await readFile(source, "utf8") })
+  }
   return files
+}
+
+async function installationFiles(scope: Scope, target: string, withCommand: boolean, version: string) {
+  const skill = skillPath(scope, target)
+  const skillDir = dirname(skill)
+  const files = [
+    { dest: skill, content: renderVersion(await readFile(join(skillAssets, "SKILL.md"), "utf8"), version) },
+    ...await referenceFiles(join(skillAssets, "references"), join(skillDir, "references")),
+  ]
+  if (scope === "project") files.push({
+    dest: join(skillDir, "agents", "openai.yaml"),
+    content: await readFile(join(skillAssets, "agents", "openai.yaml"), "utf8"),
+  })
+  if (withCommand) files.push({
+    dest: commandPath(target),
+    content: renderVersion(await readFile(join(assets, "commands", "plan-spec.md"), "utf8"), version),
+  })
+  return files
+}
+
+async function removeEmptyDirectory(path: string) {
+  try { await rmdir(path) }
+  catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+  }
 }
 
 export async function install(options: Options, upgradeCommand?: boolean) {
@@ -186,7 +224,7 @@ export async function install(options: Options, upgradeCommand?: boolean) {
   const previous = await loadInstallation(path)
   const command = scope === "project" && (upgradeCommand ?? (options.withOpencodeCommand ? true : options.withoutOpencodeCommand ? false : previous?.opencodeCommandPreference ?? (Boolean(previous?.files[commandPath(target)]) || await hasOpencodeMarker(target))))
   const version = await packageVersion()
-  const files = await installationFiles(scope, target, command)
+  const files = await installationFiles(scope, target, command, version)
   const routingPath = join(target, "AGENTS.md")
   const block = scope === "project" ? renderVersion(await readFile(join(assets, "templates", "plan-spec-project-routing.md"), "utf8"), version).trim() : undefined
   const routingExisted = block ? await exists(routingPath) : false
@@ -194,11 +232,17 @@ export async function install(options: Options, upgradeCommand?: boolean) {
   const oldSkill = scope === "project" ? oldProjectSkillPath(target) : undefined
 
   // Check every destination before writing anything. Never overwrite user edits or an unrelated skill/command.
+  const existingFiles = new Set<string>()
   for (const { dest } of files) {
-    if (!(await exists(dest))) continue
-    if (!previous?.files[dest] || hash(await readFile(dest)) !== previous.files[dest]) {
+    const info = await lstat(dest).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined
+      throw error
+    })
+    if (!info) continue
+    if (!info.isFile() || !previous?.files[dest] || hash(await readFile(dest)) !== previous.files[dest]) {
       throw new Error(`File exists or was modified; refusing to overwrite: ${dest}`)
     }
+    existingFiles.add(dest)
   }
   if (oldSkill && await exists(oldSkill)) {
     if (!previous?.files[oldSkill] || hash(await readFile(oldSkill)) !== previous.files[oldSkill]) {
@@ -219,23 +263,18 @@ export async function install(options: Options, upgradeCommand?: boolean) {
   }
 
   const recorded: Record<string, string> = {}
-  for (const { source, dest } of files) {
-    const sourceContent = await readFile(source, "utf8")
-    const content = source.endsWith("SKILL.md") || source.endsWith("plan-spec.md") ? renderVersion(sourceContent, version) : sourceContent
+  for (const { dest, content } of files) {
     await mkdir(dirname(dest), { recursive: true })
-    await writeFile(dest, content)
+    await writeFile(dest, content, { flag: existingFiles.has(dest) ? "w" : "wx" })
     recorded[dest] = hash(content)
   }
   if (oldSkill && previous?.files[oldSkill] && await exists(oldSkill)) {
     await rm(oldSkill)
-    try { await rmdir(dirname(oldSkill)) }
-    catch (error) { if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error }
+    await removeEmptyDirectory(dirname(oldSkill))
   }
   if (previousCommand && !command && previous?.files[previousCommand] && await exists(previousCommand)) await rm(previousCommand)
   if (block) {
-    const next = marker.test(existingRouting)
-      ? existingRouting.replace(marker, block)
-      : `${existingRouting.trimEnd()}${existingRouting.trim() ? "\n\n" : ""}${block}\n`
+    const next = withRoutingBlock(existingRouting, block)
     if (next !== existingRouting) await writeFile(routingPath, next, "utf8")
   }
 
@@ -280,7 +319,7 @@ export async function upgrade(options: Options) {
   if (resources.every((file) => state.resourceVersions?.[file] === version)) {
     return { scope, target, version, changed: false, resources }
   }
-  const skill = scope === "project" ? projectSkillPath(target) : join(target, "skills", "plan-spec", "SKILL.md")
+  const skill = skillPath(scope, target)
   const oldSkill = scope === "project" ? oldProjectSkillPath(target) : undefined
   const fullInstall = Boolean(state.files[skill] || (oldSkill && state.files[oldSkill]))
   if (!fullInstall) {
@@ -294,21 +333,22 @@ export async function upgrade(options: Options) {
     const command = scope === "project" && Boolean(state.files[commandPath(target)])
     const targets = new Set<string>(resources)
     const generated = new Map<string, Buffer>()
-    for (const { source, dest } of await installationFiles(scope, target, command)) {
+    for (const { dest, content } of await installationFiles(scope, target, command, version)) {
       targets.add(dest)
-      const text = await readFile(source, "utf8")
-      generated.set(dest, Buffer.from(source.endsWith("SKILL.md") || source.endsWith("plan-spec.md") ? renderVersion(text, version) : text))
+      generated.set(dest, Buffer.from(content))
     }
     targets.add(path)
+    const routingPath = join(target, "AGENTS.md")
+    if (scope === "project") targets.add(routingPath)
     const before = new Map<string, Buffer | undefined>()
     for (const file of targets) before.set(file, await readFile(file).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined
       throw error
     }))
-    if (state.routing) {
-      const text = before.get(state.routing.path)?.toString("utf8") ?? ""
+    if (scope === "project") {
+      const text = before.get(routingPath)?.toString("utf8") ?? ""
       const block = renderVersion(await readFile(join(assets, "templates", "plan-spec-project-routing.md"), "utf8"), version).trim()
-      generated.set(state.routing.path, Buffer.from(text.replace(marker, block)))
+      generated.set(routingPath, Buffer.from(withRoutingBlock(text, block)))
     }
     try {
       await install(options, command)
@@ -384,29 +424,28 @@ export async function uninstall(options: Options) {
     await rm(file)
   }
   // Only remove directories inside the skill when empty; never remove .agents/skills or user-added files.
-  const skillDir = scope === "project" ? dirname(projectSkillPath(target)) : join(target, "skills", "plan-spec")
-  if (scope === "project" && state.files[join(skillDir, "agents", "openai.yaml")]) {
-    try { await rmdir(join(skillDir, "agents")) }
-    catch (error) { if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error }
-  }
-  if (state.files[join(skillDir, "SKILL.md")]) {
-    try {
-      await rmdir(skillDir)
-    } catch (error) {
-      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+  const skillDir = dirname(skillPath(scope, target))
+  const managedDirs = new Set<string>()
+  for (const file of Object.keys(state.files)) {
+    if (!file.startsWith(`${skillDir}${sep}`)) continue
+    let dir = dirname(file)
+    while (dir !== skillDir) {
+      managedDirs.add(dir)
+      dir = dirname(dir)
     }
+    managedDirs.add(skillDir)
   }
+  for (const dir of [...managedDirs].sort((a, b) => b.length - a.length)) await removeEmptyDirectory(dir)
   if (scope === "project" && state.files[oldProjectSkillPath(target)]) {
-    try { await rmdir(dirname(oldProjectSkillPath(target))) }
-    catch (error) { if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error }
+    await removeEmptyDirectory(dirname(oldProjectSkillPath(target)))
   }
   if (state.routing && await exists(state.routing.path)) {
     const text = await readFile(state.routing.path, "utf8")
     if (text.match(marker)?.[0] !== state.routing.block) preserved.push(state.routing.path)
     else {
-      const next = text.replace(/\n?<!-- plan-spec-package:begin -->[\s\S]*?<!-- plan-spec-package:end -->\n?/, "\n").trim()
-      if (!next && state.routing.created) await rm(state.routing.path)
-      else await writeFile(state.routing.path, next ? `${next}\n` : "", "utf8")
+      const next = text.replace(/<!-- plan-spec-package:begin -->[\s\S]*?<!-- plan-spec-package:end -->(?:\r?\n)?/, "")
+      if (!next.trim() && state.routing.created) await rm(state.routing.path)
+      else await writeFile(state.routing.path, next, "utf8")
     }
   }
   // Keep the state for retrying removal of user-modified files after review.
